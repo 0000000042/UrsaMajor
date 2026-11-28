@@ -1,4 +1,5 @@
 @echo off
+chcp 65001 >nul
 title UrsaMajor - one-click install
 echo ==================================================
 echo    UrsaMajor  one-click install / update
