@@ -8,6 +8,10 @@ AI 图像鉴别器（离线，CPU）
 """
 import os, sys, csv, json, threading, queue, traceback, argparse, time
 from pathlib import Path
+from functools import lru_cache
+from contextlib import contextmanager
+from tempfile import NamedTemporaryFile
+from thumbnail32 import score as thumbnail_score
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
@@ -18,13 +22,18 @@ MEAN = np.array([0.48145466, 0.4578275, 0.40821073], np.float32)
 STD = np.array([0.26862954, 0.26130258, 0.27577711], np.float32)
 # 存疑区下界：在 Synthbuster 9 种生成器 108 张 + RAISE 实拍 59 张上，平衡准确率最高的阈值（见说明.txt）
 DOUBT = -1.30
+GRIP_THRESHOLD = -1.1
 WIN_FONTS = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
 FONT_CN = [os.path.join(WIN_FONTS, f) for f in ("msyh.ttc", "simhei.ttf", "simsun.ttc")] + ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"]
 FONT_MONO = [os.path.join(WIN_FONTS, f) for f in ("consolab.ttf", "consola.ttf", "cour.ttf")] + ["/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"]
 
 
 def find_model():
-    for d in (HOME_DIR / "模型", HOME_DIR, APP_DIR / "models", APP_DIR.parent / "模型"):
+    dirs = [HOME_DIR / "模型", HOME_DIR, APP_DIR / "models", APP_DIR.parent / "模型"]
+    if os.environ.get("URSAMAJOR_MODEL_DIR"):
+        dirs.insert(0, Path(os.environ["URSAMAJOR_MODEL_DIR"]))
+    dirs.append(Path.home() / "DFY" / "UrsaMajor" / "模型")
+    for d in dirs:
         p = d / "clipdet.onnx"
         if p.exists():
             return p
@@ -35,14 +44,19 @@ class Detector:
     def __init__(self, path, threads=0):
         import onnxruntime as ort
         so = ort.SessionOptions()
-        if threads: so.intra_op_num_threads = threads
+        so.intra_op_num_threads = threads or min(2, os.cpu_count() or 1)
+        so.inter_op_num_threads = 1
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        so.add_session_config_entry("session.intra_op.allow_spinning", "0")
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         self.s = ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
 
     @staticmethod
     def prep(im):
         """与 torchvision Resize(224, BICUBIC) + CenterCrop(224) + CLIP 归一化 一致（已逐张核对）。"""
-        im = im.convert("RGB"); w, h = im.size
+        if im.mode != "RGB":
+            im = im.convert("RGB")
+        w, h = im.size
         if w <= h: nw, nh = 224, int(224 * h / w)
         else: nh, nw = 224, int(224 * w / h)
         im = im.resize((nw, nh), Image.BICUBIC)
@@ -51,11 +65,13 @@ class Detector:
         return a.transpose(2, 0, 1)
 
     def llr(self, ims):
-        x = np.stack([self.prep(i) for i in ims]).astype(np.float32)
+        x = np.stack([self.prep(i) for i in ims])
         return self.s.run(["llr"], {"image": x})[0][:, 0].astype(float)
 
 
-def verdict(v):
+def verdict(v, *, balanced=False):
+    if balanced:
+        return ("判为AI生成", "AI") if v > GRIP_THRESHOLD else ("判为实拍", "REAL")
     if v > 0: return "判为AI生成", "AI"
     if v > DOUBT: return "存疑", "?"
     return "判为实拍", "REAL"
@@ -70,6 +86,7 @@ def tiles(im, g):
     return [((c * W // g, r * H // g, (c + 1) * W // g, (r + 1) * H // g), f"{r+1}{c+1}") for r in range(g) for c in range(g)]
 
 
+@lru_cache(maxsize=32)
 def font(cands, size):
     for p in cands:
         if os.path.exists(p):
@@ -78,60 +95,125 @@ def font(cands, size):
     return ImageFont.load_default()
 
 
-def annotate(im, whole, tile_res, out):
+def annotate(im, whole, tile_res, out, *, thumbnail=False, balanced=False):
+    if thumbnail:
+        im = im.resize((512, 512), Image.Resampling.NEAREST)
     W, H = im.size; s = max(W, H) / 1600
-    fc, fm = font(FONT_CN, max(16, int(30 * s))), font(FONT_MONO, max(12, int(22 * s)))
-    ov = Image.new("RGBA", im.size, (0, 0, 0, 0)); d = ImageDraw.Draw(ov)
+    fc, fm = font(tuple(FONT_CN), max(16, int(30 * s))), font(tuple(FONT_MONO), max(12, int(22 * s)))
+    d = ImageDraw.Draw(im, "RGBA")
     col = {"AI": (232, 70, 46), "?": (240, 180, 40), "REAL": (70, 200, 140)}
     for (box, name), v in tile_res:
         c = col[verdict(v)[1]]; d.rectangle(box, outline=c + (200,), width=max(2, int(3 * s)))
         t = f"{name}  LLR {v:+.2f}"; d.rectangle([box[0] + 4, box[1] + 4, box[0] + 14 + d.textlength(t, font=fm), box[1] + 12 + fm.size], fill=(10, 14, 22, 170))
         d.text((box[0] + 9, box[1] + 6), t, font=fm, fill=c + (255,))
-    v = whole; cn, k = verdict(v); c = col[k]
-    t1 = f"CLIP-DET // LLR {v:+.2f}  P(AI) {p_ai(v)*100:.0f}%"
+    v = whole
+    cn, k = thumbnail_verdict(v) if thumbnail else verdict(v, balanced=balanced)
+    c = col[k]
+    t1 = f"CIFAKE-32 // {v:+.2f}" if thumbnail else f"CLIP-DET // LLR {v:+.2f}  P(AI) {p_ai(v)*100:.0f}%"
+    if balanced:
+        t1 = f"GRIP // LLR {v:+.2f}  T {GRIP_THRESHOLD:+.1f}"
     pad = int(12 * s) + 4; w1 = d.textlength(t1, font=fm); w2 = d.textlength(cn, font=fc)
     y0 = H - pad * 4 - fc.size
     d.rectangle([pad, y0, pad * 4 + w1 + w2, y0 + pad * 2 + fc.size], fill=(10, 14, 22, 210), outline=c + (255,), width=max(2, int(2 * s)))
     d.text((pad * 2, y0 + pad), t1, font=fm, fill=(225, 232, 240, 255))
     d.text((pad * 3 + w1, y0 + pad - int(4 * s)), cn, font=fc, fill=c + (255,))
-    Image.alpha_composite(im.convert("RGBA"), ov).convert("RGB").save(out, quality=94)
+    with atomic_output(out, mode="wb") as file:
+        im.save(file, format="JPEG", quality=94)
+
+
+@contextmanager
+def atomic_output(destination, **open_options):
+    target = Path(destination)
+    tmp = NamedTemporaryFile(dir=target.parent, delete=False, **open_options)
+    try:
+        with tmp:
+            yield tmp
+        os.replace(tmp.name, target)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def list_inputs(p):
     p = Path(p)
     if p.is_file(): return [p]
-    return sorted(x for x in p.rglob("*") if x.suffix.lower() in EXTS and "_鉴别" not in x.stem and "鉴别输出" not in x.parts)
+    return sorted(x for x in p.rglob("*") if x.is_file() and x.suffix.lower() in EXTS and "_鉴别" not in x.stem and "鉴别输出" not in x.parts)
+
+
+def thumbnail_verdict(v):
+    return ("判为AI生成", "AI") if v > 0 else ("判为实拍", "REAL")
 
 
 def process(inp, out, opts, log, det=None):
-    mp = find_model()
-    if not mp: log("找不到模型：请把“模型”文件夹放在程序旁边。"); return 0
-    det = det or Detector(mp)
-    files = list_inputs(inp)
-    if not files: log("没有找到图片"); return 0
-    out = Path(out) if out else (Path(inp) if Path(inp).is_dir() else Path(inp).parent) / "鉴别输出"
-    out.mkdir(parents=True, exist_ok=True)
-    rows, n, t0 = [], 0, time.time()
-    for f in files:
-        try:
-            im = ImageOps.exif_transpose(Image.open(f)).convert("RGB")
-            v = float(det.llr([im])[0])
-            tr = []
-            if opts.get("grid"):
-                ts = tiles(im, opts["grid"]); vs = det.llr([im.crop(b) for b, _ in ts])
-                tr = list(zip(ts, [float(x) for x in vs]))
-            cn, _ = verdict(v)
-            rows.append({"文件": str(f), "LLR": round(v, 4), "P(AI)": round(p_ai(v), 4), "判定": cn,
-                         "分块": {name: round(x, 4) for (b, name), x in tr}})
-            if opts.get("annotate", True): annotate(im, v, tr, out / (f.stem + "_鉴别.jpg"))
-            log(f"{f.name:<42} LLR {v:+6.2f}  P(AI) {p_ai(v)*100:4.0f}%  {cn}" + (f"   分块最高 {max(x for _, x in tr):+.2f}" if tr else ""))
-            n += 1
-        except Exception as e:
-            log(f"{f.name} 失败：{e}")
-    with open(out / "鉴别结果.csv", "w", newline="", encoding="utf-8-sig") as fh:
-        w = csv.writer(fh); w.writerow(["文件", "LLR", "P(AI)", "判定", "分块LLR"])
-        for r in rows: w.writerow([r["文件"], r["LLR"], r["P(AI)"], r["判定"], json.dumps(r["分块"], ensure_ascii=False) if r["分块"] else ""])
-    log(f"完成 {n}/{len(files)} 张，用时 {time.time()-t0:.0f} 秒。结果：{out}")
+    thumbnail = opts.get("model", "clip") == "thumbnail"
+    balanced = opts.get("model") == "clip-grip"
+    grid = opts.get("grid", 0)
+    if grid not in (0, 2, 3, 4) or ((thumbnail or balanced) and grid):
+        raise ValueError("CIFAKE 和 GRIP 模式仅支持整图。常规 CLIP 支持 2、3、4 阶分块。")
+    source = Path(inp)
+    if not source.exists():
+        log(f"输入不存在：{source}")
+        return 0
+    files = list_inputs(source)
+    if not files:
+        log("没有找到图片")
+        return 0
+    if not thumbnail and det is None:
+        mp = find_model()
+        if not mp:
+            log("找不到 clipdet.onnx。请将模型放入“模型”目录或设置 URSAMAJOR_MODEL_DIR。")
+            return 0
+        det = Detector(mp)
+    output = Path(out) if out else (source if source.is_dir() else source.parent) / "鉴别输出"
+    output.mkdir(parents=True, exist_ok=True)
+    # Respect custom output directories during repeated recursive scans.
+    output_root = output.resolve()
+    if source.is_dir() and source.resolve() in output_root.parents:
+        files = [f for f in files if output_root not in f.resolve().parents]
+    n = 0
+    t0 = time.perf_counter()
+    with atomic_output(output / "鉴别结果.csv", mode="w", newline="", encoding="utf-8-sig") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["文件", "LLR", "P(AI)", "判定", "分块LLR", "模型", "CIFAKE分值"])
+        for f in files:
+            try:
+                with Image.open(f) as original:
+                    if thumbnail and original.size != (32, 32):
+                        raise ValueError("此模型仅接受原生 32×32 缩略图")
+                    im = ImageOps.exif_transpose(original).convert("RGB")
+                tr = []
+                if thumbnail:
+                    v = thumbnail_score(im)
+                    cn, _ = thumbnail_verdict(v)
+                    summary = f"CIFAKE {v:+.2f}"
+                else:
+                    v = float(det.llr([im])[0])
+                    cn, _ = verdict(v, balanced=balanced)
+                    summary = f"LLR {v:+.2f}"
+                    if grid:
+                        if min(im.size) < grid:
+                            raise ValueError("图片尺寸小于分块数")
+                        for box, name in tiles(im, grid):
+                            value = float(det.llr([im.crop(box)])[0])
+                            tr.append(((box, name), value))
+                        summary += f"  分块最高 {max(value for _, value in tr):+.2f}"
+                if opts.get("annotate", True):
+                    if source.is_dir():
+                        dest = output / f.relative_to(source).parent
+                        dest.mkdir(parents=True, exist_ok=True)
+                        name = f.name + "_鉴别.jpg"
+                    else:
+                        dest, name = output, f.stem + "_鉴别.jpg"
+                    annotate(im, v, tr, dest / name, thumbnail=thumbnail, balanced=balanced)
+                tile_values = {name: round(x, 4) for (_, name), x in tr}
+                writer.writerow([str(f), "" if thumbnail else round(v, 4),
+                                 "" if thumbnail else round(p_ai(v), 4), cn,
+                                 json.dumps(tile_values, ensure_ascii=False) if tr else "",
+                                 "CIFAKE-32" if thumbnail else ("CLIP-GRIP" if balanced else "CLIP-DET"), round(v, 4) if thumbnail else ""])
+                log(f"{f.name}    {summary}    {cn}")
+                n += 1
+            except Exception as exc:
+                log(f"{f.name} 失败：{exc}")
+    log(f"完成 {n}/{len(files)} 张，用时 {time.perf_counter()-t0:.1f} 秒。结果：{output}")
     return n
 
 
@@ -147,43 +229,99 @@ def gui():
     except Exception: pass
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
-    root = tk.Tk(); root.title("AI 图像鉴别器 · CLIP（离线）"); root.geometry("860x600")
-    q = queue.Queue(); v_in, v_out = tk.StringVar(), tk.StringVar()
-    v_grid = tk.StringVar(value="不分块"); v_ann = tk.BooleanVar(value=True)
-    frm = ttk.Frame(root, padding=12); frm.pack(fill="both", expand=True); frm.columnconfigure(1, weight=1)
+    root = tk.Tk()
+    root.title("UrsaMajor · 离线图像鉴别")
+    root.geometry("860x560")
+    root.minsize(630, 400)
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    paper = "#ece9d8"
+    root.configure(background=paper)
+    style.configure(".", background=paper, foreground="#162f4b", font=("Tahoma", 9))
+    style.configure("TButton", background="#faf9ef", padding=(9, 4))
+    style.configure("Run.TButton", background="#daefbc", foreground="#173a1f")
+    style.map("TButton", background=[("active", "#e5f1ff")])
+    header = tk.Canvas(root, height=48, background="#1554a8", highlightthickness=0)
+    header.pack(fill="x")
+    header.create_text(16, 24, text="UrsaMajor   /   图像鉴别", fill="white", anchor="w", font=("Tahoma", 15, "bold"))
+    # Big Dipper motif on the instrument panel.
+    points = [0, 5, 23, 8, 41, 18, 60, 16, 73, 33, 99, 29, 103, 13, 60, 16]
+    def draw_stars(event):
+        header.delete("stars")
+        coords = [n + event.width - 126 if i % 2 == 0 else n for i, n in enumerate(points)]
+        header.create_line(*coords, fill="#7eaedb", tags="stars")
+        for x, y in zip(coords[::2], coords[1::2]):
+            header.create_oval(x-2, y-2, x+2, y+2, fill="#e1efff", outline="", tags="stars")
+    header.bind("<Configure>", draw_stars)
+    q = queue.Queue()
+    v_in, v_out = tk.StringVar(), tk.StringVar()
+    v_grid = tk.StringVar(value="不分块")
+    v_ann = tk.BooleanVar(value=True)
+    v_model = tk.StringVar(value="原生 32×32 · CIFAKE" if os.environ.get("URSAMAJOR_DEFAULT_MODEL") == "thumbnail" else "常规照片 · CLIP")
+    frm = ttk.Frame(root, padding=12)
+    frm.pack(fill="both", expand=True)
+    frm.columnconfigure(1, weight=1)
     ttk.Label(frm, text="图片或文件夹").grid(row=0, column=0, sticky="w")
     ttk.Entry(frm, textvariable=v_in).grid(row=0, column=1, sticky="we", padx=6)
     bf = ttk.Frame(frm); bf.grid(row=0, column=2)
     ttk.Button(bf, text="选文件夹", command=lambda: v_in.set(filedialog.askdirectory() or v_in.get())).pack(side="left")
     ttk.Button(bf, text="选图片", command=lambda: v_in.set(filedialog.askopenfilename(filetypes=[("图片", " ".join("*" + e for e in EXTS))]) or v_in.get())).pack(side="left", padx=4)
-    ttk.Label(frm, text="输出文件夹（留空=旁边的“鉴别输出”）").grid(row=1, column=0, sticky="w", pady=6)
+    ttk.Label(frm, text="输出目录（可选）").grid(row=1, column=0, sticky="w", pady=6)
     ttk.Entry(frm, textvariable=v_out).grid(row=1, column=1, sticky="we", padx=6)
     ttk.Button(frm, text="选择", command=lambda: v_out.set(filedialog.askdirectory() or v_out.get())).grid(row=1, column=2, sticky="w")
     of = ttk.Frame(frm); of.grid(row=2, column=1, sticky="w", pady=4)
+    picker = ttk.Combobox(of, textvariable=v_model, values=["常规照片 · CLIP", "原生 32×32 · CIFAKE", "整图均衡 · GRIP"],
+                          state="readonly", width=19)
+    picker.pack(side="left", padx=(0, 8))
     ttk.Label(of, text="分块检测").pack(side="left")
-    ttk.Combobox(of, textvariable=v_grid, values=["不分块", "2×2", "3×3", "4×4"], state="readonly", width=7).pack(side="left", padx=6)
+    grids = ttk.Combobox(of, textvariable=v_grid, values=["不分块", "2×2", "3×3", "4×4"], state="readonly", width=7)
+    grids.pack(side="left", padx=6)
+    def switch_mode(event):
+        whole_only = not v_model.get().endswith("CLIP")
+        if whole_only:
+            v_grid.set("不分块")
+        grids.configure(state="disabled" if whole_only else "readonly")
+    picker.bind("<<ComboboxSelected>>", switch_mode)
+    switch_mode(None)
     ttk.Checkbutton(of, text="输出带标注的图片", variable=v_ann).pack(side="left", padx=10)
-    btn = ttk.Button(frm, text="开始鉴别"); btn.grid(row=3, column=1, sticky="w", pady=6)
-    logbox = tk.Text(frm, height=20, wrap="none", font=("Consolas", 10)); logbox.grid(row=4, column=0, columnspan=3, sticky="nsew")
+    btn = ttk.Button(frm, text="开始鉴别", style="Run.TButton"); btn.grid(row=3, column=1, sticky="w", pady=6)
+    logbox = tk.Text(frm, height=12, wrap="word", background="#10243a", foreground="#c6e8ed", padx=8, pady=8, font=("Consolas", 10)); logbox.grid(row=4, column=0, columnspan=3, sticky="nsew")
     frm.rowconfigure(4, weight=1)
     log = q.put
     def pump():
-        while not q.empty(): logbox.insert("end", q.get() + "\n"); logbox.see("end")
+        for _ in range(80):
+            try:
+                msg = q.get_nowait()
+            except queue.Empty:
+                break
+            if msg is None:
+                btn.state(["!disabled"])
+            else:
+                logbox.insert("end", msg + "\n")
+        count = int(logbox.index("end-1c").split(".")[0])
+        if count > 1100:
+            logbox.delete("1.0", f"{count - 1000}.0")
+        logbox.see("end")
         root.after(150, pump)
     state = {"det": None}
     def start():
         if not v_in.get(): messagebox.showwarning("缺少输入", "请先选图片或文件夹"); return
         g = {"不分块": 0, "2×2": 2, "3×3": 3, "4×4": 4}[v_grid.get()]
+        src, dst = v_in.get(), v_out.get().strip()
+        model = {"原生 32×32 · CIFAKE": "thumbnail", "整图均衡 · GRIP": "clip-grip"}.get(v_model.get(), "clip")
+        if model == "clip-grip":
+            log(f"GRIP 均衡二分类，整图 LLR > {GRIP_THRESHOLD:+.1f} 判为 AI。")
+        opts = {"grid": g, "annotate": v_ann.get(), "model": model}
         btn.state(["disabled"])
         def work():
             try:
-                if state["det"] is None:
+                if model != "thumbnail" and state["det"] is None:
                     mp = find_model()
                     if not mp: log("找不到模型：请把“模型”文件夹放在程序旁边。"); return
                     log("正在加载模型（约 1.2 GB，第一次需要十几秒）…"); state["det"] = Detector(mp)
-                process(v_in.get(), v_out.get().strip(), {"grid": g, "annotate": v_ann.get()}, log, state["det"])
+                process(src, dst, opts, log, state["det"])
             except Exception: log("出错：\n" + traceback.format_exc())
-            finally: root.after(0, lambda: btn.state(["!disabled"]))
+            finally: q.put(None)
         threading.Thread(target=work, daemon=True).start()
     btn.configure(command=start)
     log(HELP); pump(); root.mainloop()
@@ -191,15 +329,20 @@ def gui():
 
 def cli(argv):
     ap = argparse.ArgumentParser(prog="AI图像鉴别器"); ap.add_argument("src"); ap.add_argument("--out", default="")
-    ap.add_argument("--grid", type=int, default=0); ap.add_argument("--no-annotate", action="store_true")
+    ap.add_argument("--model", choices=("clip", "thumbnail", "clip-grip"), default="clip")
+    ap.add_argument("--grid", type=int, choices=(0, 2, 3, 4), default=0); ap.add_argument("--no-annotate", action="store_true")
     a = ap.parse_args(argv)
-    print(HELP)
-    return process(a.src, a.out, {"grid": a.grid, "annotate": not a.no_annotate}, print)
+    if a.model != "clip" and a.grid:
+        ap.error("此模式仅支持整图")
+    messages = {"clip": HELP, "thumbnail": "CIFAKE 原生 32×32 专项鉴别，分值 > 0 判为 AI。",
+                "clip-grip": f"GRIP 均衡二分类，整图 LLR > {GRIP_THRESHOLD:+.1f} 判为 AI。"}
+    print(messages[a.model])
+    return process(a.src, a.out, {"grid": a.grid, "model": a.model, "annotate": not a.no_annotate}, print)
 
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--cli":
-        cli(sys.argv[2:])
+        raise SystemExit(0 if cli(sys.argv[2:]) else 1)
     else:
         try: gui()
         except Exception:
