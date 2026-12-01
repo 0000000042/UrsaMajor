@@ -10,8 +10,8 @@ if (Test-Path -LiteralPath $localSource) {
 }
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
-$Owner = '0000000042'; $Repo = 'UrsaMajor'; $Tag = 'v1.1.0'
-$ArchiveSHA256 = 'DF1B98FA7087189349A9AE64EDE44863D032828D024275BB196004DF7F5FAF49'
+$Owner = '0000000042'; $Repo = 'UrsaMajor'; $Tag = 'v1.2.0'
+$ArchiveSHA256 = 'FA0DF937EB5B95C5DA3435237DA69E0E54B20B3E7A77BC058664090EF2447FD3'
 $Name  = 'UrsaMajor AI图像鉴别器'
 $Root  = Join-Path $env:USERPROFILE 'DFY'
 $Dest  = Join-Path $Root $Repo
@@ -283,7 +283,8 @@ try {
   if ($free -lt $NeedGB) { throw "磁盘空间不够：需要约 $NeedGB GB，现在只剩 $free GB。" }
   $dl = Join-Path $Dest '_download'
 
-  Import-LegacyModel @((Join-Path $Dest '模型'), (Join-Path $Root 'Sextans\模型'))
+  # 离线安装：“模型”文件夹放在脚本旁边也行
+  Import-LegacyModel @((Join-Path $PSScriptRoot '模型'), (Join-Path $Dest '模型'), (Join-Path $Root 'Sextans\模型'))
   if (($args -notcontains '-Repair') -and (Test-Installed $Dest $ArchiveSHA256 'UrsaMajor.exe')) {
     Say "  $Tag 已安装，跳过下载（加 -Repair 强制重装）" 'DarkGray'
   } else {

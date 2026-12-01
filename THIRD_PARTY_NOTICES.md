@@ -11,7 +11,7 @@
 - 授权：MIT
 
 ## Python 依赖（发布包内）
-- numpy（BSD-3-Clause）、Pillow（MIT-CMU）、onnxruntime（MIT）、Python 运行时（PSF License）；PyInstaller 打包。
+- numpy（BSD-3-Clause）、Pillow（MIT-CMU）、onnxruntime-directml（MIT；内含 Microsoft DirectML 运行库 DirectML.dll，按 ONNX Runtime 的条款随包再分发）、Python 运行时（PSF License）；PyInstaller 打包。
 
 ## 示例图
 - The Metropolitan Museum of Art Open Access（CC0）。
