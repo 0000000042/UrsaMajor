@@ -1,4 +1,8 @@
-"""Native-resolution CIFAKE texture and colour classifier."""
+"""Native-resolution CIFAKE texture and colour classifier.
+
+Shared module: canonical copy in UrsaMajor/src (with thumbnail32.npz); Sextans carries identical copies
+(Sextans/tools/sync_shared.py).
+"""
 from functools import lru_cache
 from pathlib import Path
 

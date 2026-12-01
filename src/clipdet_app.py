@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-AI 图像鉴别器（离线，CPU）
+AI 图像鉴别器（离线：CPU，有独立显卡时用 DirectML）
+共用模块：权威版本在 UrsaMajor/src，Sextans 带一份完全相同的副本（Sextans/tools/sync_shared.py 同步）。
 模型：Cozzolino, Poggi, Corvi, Nießner, Verdoliva, "Raising the Bar of AI-generated Image Detection with CLIP",
       CVPR Workshops 2024, arXiv:2312.00195；代码与线性层权重 github.com/grip-unina/ClipBased-SyntheticImageDetection
       （Apache-2.0，权重 clipdet_latent10k_plus）。主干 open_clip ViT-L/14，LAION CommonPool XL s13B b90K。
@@ -11,9 +12,12 @@ from pathlib import Path
 from functools import lru_cache
 from contextlib import contextmanager
 from tempfile import NamedTemporaryFile
+from collections import Counter
 from thumbnail32 import score as thumbnail_score
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+import dfy_runtime
 
 APP_DIR = Path(__file__).resolve().parent
 HOME_DIR = Path(os.environ.get("DFY_HUD_HOME") or APP_DIR)
@@ -22,7 +26,13 @@ MEAN = np.array([0.48145466, 0.4578275, 0.40821073], np.float32)
 STD = np.array([0.26862954, 0.26130258, 0.27577711], np.float32)
 # 存疑区下界：在 Synthbuster 9 种生成器 108 张 + RAISE 实拍 59 张上，平衡准确率最高的阈值（见说明.txt）
 DOUBT = -1.30
+# GRIP 均衡二分类阈值：在 docs/grip-scores.csv 的 calibration 半（96 张，8 组各 12 张）上平衡准确率最高（0.792）；
+# 在独立的 evaluation 半上 0.760（AI 召回 0.854，实拍召回 0.667），优于 LLR 0 的 0.719。tools/evaluate_clip.py 可复现。
 GRIP_THRESHOLD = -1.1
+CLIP_MODEL_STORE = "clipdet-v1"          # 安装程序把这份模型存一次，再硬链接到 UrsaMajor 和 Sextans
+# 显卡自检：clipdet v1 在 dfy_runtime.probe_feeds() 输入上的 CPU 结果。UHD 620 的 DirectML 在这里算出 +10.8，
+# 对每张图都给出约 +10.7（全判 AI），所以显卡结果必须先和它对上才用。
+GPU_PROBE_LLR = (1.5720013, 0.05)
 WIN_FONTS = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
 FONT_CN = [os.path.join(WIN_FONTS, f) for f in ("msyh.ttc", "simhei.ttf", "simsun.ttc")] + ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"]
 FONT_MONO = [os.path.join(WIN_FONTS, f) for f in ("consolab.ttf", "consola.ttf", "cour.ttf")] + ["/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"]
@@ -32,7 +42,7 @@ def find_model():
     dirs = [HOME_DIR / "模型", HOME_DIR, APP_DIR / "models", APP_DIR.parent / "模型"]
     if os.environ.get("URSAMAJOR_MODEL_DIR"):
         dirs.insert(0, Path(os.environ["URSAMAJOR_MODEL_DIR"]))
-    dirs.append(Path.home() / "DFY" / "UrsaMajor" / "模型")
+    dirs += [dfy_runtime.shared_model_dir(CLIP_MODEL_STORE), Path.home() / "DFY" / "UrsaMajor" / "模型"]
     for d in dirs:
         p = d / "clipdet.onnx"
         if p.exists():
@@ -41,15 +51,13 @@ def find_model():
 
 
 class Detector:
-    def __init__(self, path, threads=0):
-        import onnxruntime as ort
-        so = ort.SessionOptions()
-        so.intra_op_num_threads = threads or min(2, os.cpu_count() or 1)
-        so.inter_op_num_threads = 1
-        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        so.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self.s = ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
+    def __init__(self, path, log=None):
+        # ViT-L/14 runs fastest one image at a time on the CPU; a discrete GPU takes whole tile grids.
+        self.s = dfy_runtime.Model(path, cpu_batch=1, gpu_batch=16, arena=True, log=log, verify=GPU_PROBE_LLR)
+
+    @property
+    def device(self):
+        return self.s.device
 
     @staticmethod
     def prep(im):
@@ -65,8 +73,7 @@ class Detector:
         return a.transpose(2, 0, 1)
 
     def llr(self, ims):
-        x = np.stack([self.prep(i) for i in ims])
-        return self.s.run(["llr"], {"image": x})[0][:, 0].astype(float)
+        return self.s.run_batched("llr", "image", [self.prep(i) for i in ims])[:, 0].astype(float)
 
 
 def verdict(v, *, balanced=False):
@@ -139,6 +146,14 @@ def list_inputs(p):
     return sorted(x for x in p.rglob("*") if x.is_file() and x.suffix.lower() in EXTS and "_鉴别" not in x.stem and "鉴别输出" not in x.parts)
 
 
+def annotated_names(files):
+    """标注图文件名：<主名>_鉴别.jpg（与 Cetus 的 _HUD、Sextans 的 _工作站 一致）。
+    同一文件夹里主名相同的输入（a.jpg 与 a.png）才带上扩展名区分：a_jpg_鉴别.jpg、a_png_鉴别.jpg。"""
+    stems = Counter((f.parent, f.stem.lower()) for f in files)
+    return {f: f"{f.stem}_{f.suffix[1:].lower()}_鉴别.jpg" if stems[(f.parent, f.stem.lower())] > 1
+            else f"{f.stem}_鉴别.jpg" for f in files}
+
+
 def thumbnail_verdict(v):
     return ("判为AI生成", "AI") if v > 0 else ("判为实拍", "REAL")
 
@@ -162,13 +177,15 @@ def process(inp, out, opts, log, det=None):
         if not mp:
             log("找不到 clipdet.onnx。请将模型放入“模型”目录或设置 URSAMAJOR_MODEL_DIR。")
             return 0
-        det = Detector(mp)
+        det = Detector(mp, log)
+        log(f"推理设备：{det.device}")
     output = Path(out) if out else (source if source.is_dir() else source.parent) / "鉴别输出"
     output.mkdir(parents=True, exist_ok=True)
     # Respect custom output directories during repeated recursive scans.
     output_root = output.resolve()
     if source.is_dir() and source.resolve() in output_root.parents:
         files = [f for f in files if output_root not in f.resolve().parents]
+    names = annotated_names(files)
     n = 0
     t0 = time.perf_counter()
     with atomic_output(output / "鉴别结果.csv", mode="w", newline="", encoding="utf-8-sig") as fh:
@@ -192,18 +209,13 @@ def process(inp, out, opts, log, det=None):
                     if grid:
                         if min(im.size) < grid:
                             raise ValueError("图片尺寸小于分块数")
-                        for box, name in tiles(im, grid):
-                            value = float(det.llr([im.crop(box)])[0])
-                            tr.append(((box, name), value))
+                        grid_tiles = tiles(im, grid)                  # 显卡上一次算完整个网格
+                        tr = list(zip(grid_tiles, (float(x) for x in det.llr([im.crop(b) for b, _ in grid_tiles]))))
                         summary += f"  分块最高 {max(value for _, value in tr):+.2f}"
                 if opts.get("annotate", True):
-                    if source.is_dir():
-                        dest = output / f.relative_to(source).parent
-                        dest.mkdir(parents=True, exist_ok=True)
-                        name = f.name + "_鉴别.jpg"
-                    else:
-                        dest, name = output, f.stem + "_鉴别.jpg"
-                    annotate(im, v, tr, dest / name, thumbnail=thumbnail, balanced=balanced)
+                    dest = output / f.relative_to(source).parent if source.is_dir() else output
+                    dest.mkdir(parents=True, exist_ok=True)
+                    annotate(im, v, tr, dest / names[f], thumbnail=thumbnail, balanced=balanced)
                 tile_values = {name: round(x, 4) for (_, name), x in tr}
                 writer.writerow([str(f), "" if thumbnail else round(v, 4),
                                  "" if thumbnail else round(p_ai(v), 4), cn,
@@ -318,13 +330,14 @@ def gui():
                 if model != "thumbnail" and state["det"] is None:
                     mp = find_model()
                     if not mp: log("找不到模型：请把“模型”文件夹放在程序旁边。"); return
-                    log("正在加载模型（约 1.2 GB，第一次需要十几秒）…"); state["det"] = Detector(mp)
+                    log("正在加载模型（约 1.2 GB，第一次需要十几秒）…"); state["det"] = Detector(mp, log)
+                    log(f"推理设备：{state['det'].device}")
                 process(src, dst, opts, log, state["det"])
             except Exception: log("出错：\n" + traceback.format_exc())
             finally: q.put(None)
         threading.Thread(target=work, daemon=True).start()
     btn.configure(command=start)
-    log(HELP); pump(); root.mainloop()
+    log(HELP); log("本机：" + dfy_runtime.describe()); pump(); root.mainloop()
 
 
 def cli(argv):
