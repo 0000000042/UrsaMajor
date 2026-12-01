@@ -9,7 +9,8 @@ if (Test-Path -LiteralPath $localSource) {
 }
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
-$Owner = '0000000042'; $Repo = 'UrsaMajor'; $Tag = 'v1.0.0'
+$Owner = '0000000042'; $Repo = 'UrsaMajor'; $Tag = 'v1.1.0'
+$ArchiveHash = 'DF1B98FA7087189349A9AE64EDE44863D032828D024275BB196004DF7F5FAF49'
 $Name  = 'UrsaMajor AI图像鉴别器'
 $Root  = Join-Path $env:USERPROFILE 'DFY'
 $Dest  = Join-Path $Root $Repo
@@ -31,6 +32,13 @@ function Fetch([string]$Url, [string]$Out) {
   }
   if (-not $ok) { Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing }
   Move-Item -Force -LiteralPath $part -Destination $Out
+}
+function ArchiveMatches([string]$File) {
+  $sha = [Security.Cryptography.SHA256]::Create()
+  $stream = [IO.File]::OpenRead($File)
+  try {
+    return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') -eq $ArchiveHash
+  } finally { $stream.Dispose(); $sha.Dispose() }
 }
 function Unzip([string]$Zip, [string]$To) {
   Say "  解压 $(Split-Path $Zip -Leaf)"
@@ -102,18 +110,23 @@ try {
   New-Item -ItemType Directory -Force -Path $Dest | Out-Null
   $dl = Join-Path $Dest '_download'
 
-  Fetch "$Base/UrsaMajor-win64.zip" (Join-Path $dl 'UrsaMajor-win64.zip')
-  Unzip (Join-Path $dl 'UrsaMajor-win64.zip') $Dest
-  $files = @('clipdet.onnx', 'clipdet_weights_01.bin', 'clipdet_weights_02.bin', 'clipdet_weights_03.bin', 'clipdet_weights_04.bin', 'clipdet_weights_05.bin', 'clipdet_weights_06.bin', 'clipdet_weights_07.bin', 'clipdet_weights_08.bin', 'clipdet_weights_09.bin', 'clipdet_weights_10.bin', 'clipdet_weights_11.bin', 'clipdet_weights_12.bin', 'clipdet_weights_13.bin', 'clipdet_weights_14.bin', 'clipdet_weights_15.bin', 'clipdet_weights_16.bin', 'clipdet_weights_17.bin', 'clipdet_weights_18.bin', 'clipdet_weights_19.bin', 'clipdet_weights_20.bin', 'clipdet_weights_21.bin', 'clipdet_weights_22.bin', 'clipdet_weights_23.bin', 'clipdet_weights_24.bin', 'clipdet_weights_25.bin')
-  $i = 0
-  foreach ($f in $files) { $i++; Say "[模型 $i/$($files.Count)]" 'DarkCyan'; Fetch "$Base/$f" (Join-Path $Dest "模型\$f") }
+  $localArchive = Join-Path $PSScriptRoot 'UrsaMajor-win64.zip'
+  if (Test-Path -LiteralPath $localArchive -PathType Leaf) {
+    $archive = $localArchive
+    if (-not (ArchiveMatches $archive)) { throw "SHA-256 mismatch: $archive" }
+  } else {
+    $archive = Join-Path $dl "UrsaMajor-$Tag-win64.zip"
+    if (-not ((Test-Path -LiteralPath $archive) -and (ArchiveMatches $archive))) {
+      if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive }
+      Fetch "$Base/UrsaMajor-win64.zip" $archive
+      if (-not (ArchiveMatches $archive)) { throw "SHA-256 mismatch: $archive" }
+    }
+  }
+  Unzip $archive $Dest
   $Launch = Join-Path $Dest 'UrsaMajor.exe'
-  Shortcut $Name $Launch $Launch
-
-  Say ''
-  Say "完成！Done! 桌面快捷方式 / Desktop shortcut: $Name" 'Green'
-  Say "程序文件在：$Dest"
-  Start-Process -FilePath $Launch -WorkingDirectory (Split-Path $Launch)
+  if ($args -notcontains '-NoShortcuts') { Shortcut $Name $Launch $Launch }
+  Say "安装完成 / Installed: $Dest" 'Green'
+  if ($args -notcontains '-NoLaunch') { Start-Process -FilePath $Launch -WorkingDirectory $Dest }
   exit 0
 } catch {
   Say ''
